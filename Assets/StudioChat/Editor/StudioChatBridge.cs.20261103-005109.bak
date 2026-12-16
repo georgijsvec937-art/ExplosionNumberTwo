@@ -1,0 +1,212 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace LocalStudio.Chat
+{
+    [Serializable] internal class StudioComponentInfo { public string type; public string script; }
+    [Serializable] internal class StudioSelectionInfo
+    {
+        public string name, hierarchy_path, asset_path, tag, position, rotation, scale;
+        public int layer;
+        public bool active;
+        public StudioComponentInfo[] components;
+    }
+    [Serializable] internal class StudioUnitySnapshot
+    {
+        public string session_id, project_name, project_path, unity_version, scene_name, scene_path;
+        public bool scene_dirty;
+        public StudioSelectionInfo selection;
+        public string[] console;
+    }
+
+    [InitializeOnLoad]
+    internal static class StudioChatBridge
+    {
+        const string BaseUrl = "http://127.0.0.1:7860";
+        static readonly string SessionId = Guid.NewGuid().ToString("N");
+        static readonly List<string> Logs = new List<string>();
+        static double nextHeartbeat;
+        internal static bool Connected { get; private set; }
+        internal static string LastError { get; private set; } = "";
+
+        static StudioChatBridge()
+        {
+            Selection.selectionChanged += Changed;
+            EditorSceneManager.activeSceneChangedInEditMode += SceneChanged;
+            EditorApplication.hierarchyChanged += Changed;
+            EditorApplication.update += Update;
+            Application.logMessageReceived += LogReceived;
+            AssemblyReloadEvents.beforeAssemblyReload += () => { if (Connected) Post("/api/unity/live/disconnect", "{}"); };
+        }
+
+        [MenuItem("Tools/Студия/Связь с чатом")]
+        public static void OpenWindow() => StudioChatWindow.Open();
+
+        internal static void Connect()
+        {
+            Connected = true;
+            LastError = "";
+            Post("/api/unity/live/connect", JsonUtility.ToJson(BuildSnapshot()), true);
+            nextHeartbeat = EditorApplication.timeSinceStartup + 3.0;
+            Repaint();
+        }
+
+        internal static void Disconnect()
+        {
+            Connected = false;
+            Post("/api/unity/live/disconnect", "{}");
+            Repaint();
+        }
+
+        internal static void SendSnapshot()
+        {
+            if (!Connected) return;
+            Post("/api/unity/live/heartbeat", JsonUtility.ToJson(BuildSnapshot()), true);
+            nextHeartbeat = EditorApplication.timeSinceStartup + 3.0;
+        }
+
+        static void Update() { if (Connected && EditorApplication.timeSinceStartup >= nextHeartbeat) SendSnapshot(); }
+        static void Changed() { if (Connected) SendSnapshot(); Repaint(); }
+        static void SceneChanged(Scene oldScene, Scene newScene) => Changed();
+
+        static void LogReceived(string condition, string stackTrace, LogType type)
+        {
+            if (!Connected) return;
+            Logs.Add(type + ": " + condition);
+            if (Logs.Count > 30) Logs.RemoveAt(0);
+        }
+
+        static StudioUnitySnapshot BuildSnapshot()
+        {
+            var scene = SceneManager.GetActiveScene();
+            return new StudioUnitySnapshot
+            {
+                session_id = SessionId,
+                project_name = System.IO.Path.GetFileName(System.IO.Directory.GetParent(Application.dataPath).FullName),
+                project_path = System.IO.Directory.GetParent(Application.dataPath).FullName,
+                unity_version = Application.unityVersion,
+                scene_name = scene.IsValid() ? scene.name : "",
+                scene_path = scene.IsValid() ? scene.path : "",
+                scene_dirty = scene.IsValid() && scene.isDirty,
+                selection = BuildSelection(),
+                console = Logs.ToArray()
+            };
+        }
+
+        static StudioSelectionInfo BuildSelection()
+        {
+            var obj = Selection.activeObject;
+            if (obj == null) return null;
+            var go = Selection.activeGameObject;
+            var info = new StudioSelectionInfo { name = obj.name, asset_path = AssetDatabase.GetAssetPath(obj) };
+            if (go == null) return info;
+            info.hierarchy_path = HierarchyPath(go.transform);
+            info.tag = go.tag;
+            info.layer = go.layer;
+            info.active = go.activeInHierarchy;
+            info.position = go.transform.position.ToString("F3");
+            info.rotation = go.transform.eulerAngles.ToString("F3");
+            info.scale = go.transform.localScale.ToString("F3");
+            var components = new List<StudioComponentInfo>();
+            foreach (var component in go.GetComponents<Component>())
+            {
+                if (component == null) { components.Add(new StudioComponentInfo { type = "Missing Script", script = "" }); continue; }
+                string script = "";
+                var behaviour = component as MonoBehaviour;
+                if (behaviour != null)
+                {
+                    var mono = MonoScript.FromMonoBehaviour(behaviour);
+                    if (mono != null) script = AssetDatabase.GetAssetPath(mono);
+                }
+                components.Add(new StudioComponentInfo { type = component.GetType().FullName, script = script });
+            }
+            info.components = components.ToArray();
+            return info;
+        }
+
+        static string HierarchyPath(Transform t)
+        {
+            string path = t.name;
+            while (t.parent != null) { t = t.parent; path = t.name + "/" + path; }
+            return path;
+        }
+
+        static void Post(string route, string json, bool connectionRequest = false)
+        {
+            try
+            {
+                var client = new WebClient();
+                client.Headers[HttpRequestHeader.ContentType] = "application/json";
+                client.UploadStringCompleted += (sender, args) =>
+                {
+                    if (args.Error != null)
+                    {
+                        var webError = args.Error as WebException;
+                        var response = webError != null ? webError.Response as HttpWebResponse : null;
+                        LastError = response != null && response.StatusCode == HttpStatusCode.Conflict
+                            ? "Связь отключена в Студии. Нажмите «Подключить», когда она снова понадобится."
+                            : "Студия недоступна: " + args.Error.Message;
+                        if (connectionRequest) Connected = false;
+                    }
+                    else LastError = "";
+                    client.Dispose();
+                    EditorApplication.delayCall += Repaint;
+                };
+                client.UploadStringAsync(new Uri(BaseUrl + route), "POST", json);
+            }
+            catch (Exception e) { LastError = e.Message; Connected = false; Repaint(); }
+        }
+
+        static void Repaint()
+        {
+            foreach (var window in Resources.FindObjectsOfTypeAll<StudioChatWindow>()) window.Repaint();
+        }
+    }
+
+    internal class StudioChatWindow : EditorWindow
+    {
+        internal static void Open()
+        {
+            var window = GetWindow<StudioChatWindow>();
+            window.titleContent = new GUIContent("Студия");
+            window.minSize = new Vector2(330, 230);
+            window.Show();
+        }
+
+        void OnGUI()
+        {
+            EditorGUILayout.Space(10);
+            GUILayout.Label("Связь с локальным чатом", EditorStyles.boldLabel);
+            EditorGUILayout.HelpBox("Передаёт в Студию текущую сцену, выбранный объект, список компонентов, связанные C#-скрипты и новые сообщения Console. Доступ только для чтения.", MessageType.Info);
+            EditorGUILayout.Space(6);
+            var scene = SceneManager.GetActiveScene();
+            EditorGUILayout.LabelField("Проект", System.IO.Path.GetFileName(System.IO.Directory.GetParent(Application.dataPath).FullName));
+            EditorGUILayout.LabelField("Сцена", scene.IsValid() ? scene.name : "—");
+            EditorGUILayout.LabelField("Выбрано", Selection.activeObject != null ? Selection.activeObject.name : "ничего");
+            EditorGUILayout.Space(8);
+            var old = GUI.backgroundColor;
+            if (StudioChatBridge.Connected)
+            {
+                GUI.backgroundColor = new Color(0.75f, 0.45f, 0.25f);
+                if (GUILayout.Button("Отключить от Студии", GUILayout.Height(36))) StudioChatBridge.Disconnect();
+                GUI.backgroundColor = old;
+                EditorGUILayout.HelpBox("Подключено. Изменения выбора автоматически передаются в чат.", MessageType.None);
+                if (GUILayout.Button("Обновить контекст сейчас")) StudioChatBridge.SendSnapshot();
+            }
+            else
+            {
+                GUI.backgroundColor = new Color(0.35f, 0.65f, 0.45f);
+                if (GUILayout.Button("Подключить к Студии", GUILayout.Height(36))) StudioChatBridge.Connect();
+                GUI.backgroundColor = old;
+            }
+            if (!string.IsNullOrEmpty(StudioChatBridge.LastError)) EditorGUILayout.HelpBox(StudioChatBridge.LastError, MessageType.Error);
+            EditorGUILayout.Space(5);
+            if (GUILayout.Button("Открыть чат Студии")) Application.OpenURL("http://127.0.0.1:7860/?tab=chat");
+        }
+    }
+}
